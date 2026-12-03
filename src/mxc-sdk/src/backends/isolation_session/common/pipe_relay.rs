@@ -54,9 +54,8 @@ pub(super) fn duplicate_handle(handle: HANDLE) -> Result<OwnedHandle, WxcError> 
 /// Parameters for a pipe relay thread. The thread reads `reader` and writes
 /// every chunk to `h_write`, flushing after each write.
 ///
-/// `progress_bytes` is bumped after each successful destination write. The
-/// teardown path polls it to distinguish a healthy slow drain from a relay that
-/// is stuck because a child process still holds the pipe open.
+/// Even states identify successive source reads. Odd states mean the relay
+/// holds a chunk for delivery, including the destination flush.
 ///
 /// # Ownership
 /// Ownership of this struct transfers to the relay thread, which frees it on
@@ -64,7 +63,7 @@ pub(super) fn duplicate_handle(handle: HANDLE) -> Result<OwnedHandle, WxcError> 
 struct PipeRelayParams {
     reader: InterruptiblePipeReader,
     h_write: OwnedHandle,
-    progress_bytes: Arc<AtomicU64>,
+    read_state: Arc<AtomicU64>,
     stdin_closer: Option<StdinCloser>,
 }
 
@@ -74,7 +73,7 @@ pub(super) type StdinCloser = Box<dyn FnOnce() + Send>;
 pub(super) struct PipeRelay {
     thread: OwnedHandle,
     canceller: PipeReadCanceller,
-    progress_bytes: Arc<AtomicU64>,
+    read_state: Arc<AtomicU64>,
 }
 
 impl PipeRelay {
@@ -90,8 +89,8 @@ impl PipeRelay {
         self.canceller.close();
     }
 
-    fn progress_bytes(&self) -> u64 {
-        self.progress_bytes.load(Ordering::Relaxed)
+    fn read_state(&self) -> u64 {
+        self.read_state.load(Ordering::Relaxed)
     }
 }
 
@@ -120,6 +119,7 @@ unsafe extern "system" fn pipe_relay_thread_proc(param: *mut core::ffi::c_void) 
             Ok(n) => n,
         };
 
+        params.read_state.fetch_add(1, Ordering::Relaxed);
         let mut bytes_written = 0u32;
         if WriteFile(
             params.h_write.get(),
@@ -132,11 +132,8 @@ unsafe extern "system" fn pipe_relay_thread_proc(param: *mut core::ffi::c_void) 
         {
             break false;
         }
-        params
-            .progress_bytes
-            .fetch_add(bytes_written as u64, Ordering::Relaxed);
-
         let _ = FlushFileBuffers(params.h_write.get());
+        params.read_state.fetch_add(1, Ordering::Relaxed);
     };
 
     let stdin_closer = params.stdin_closer.take();
@@ -177,11 +174,11 @@ pub(super) unsafe fn create_relay_thread_with_stdin_closer(
 ) -> Result<PipeRelay, WxcError> {
     let reader = InterruptiblePipeReader::new(duplicate_handle(h_read)?);
     let canceller = reader.canceller();
-    let progress_bytes = Arc::new(AtomicU64::new(0));
+    let read_state = Arc::new(AtomicU64::new(0));
     let raw = Box::into_raw(Box::new(PipeRelayParams {
         reader,
         h_write: duplicate_handle(h_write)?,
-        progress_bytes: Arc::clone(&progress_bytes),
+        read_state: Arc::clone(&read_state),
         stdin_closer,
     }));
     match unsafe {
@@ -197,7 +194,7 @@ pub(super) unsafe fn create_relay_thread_with_stdin_closer(
         Ok(handle) => Ok(PipeRelay {
             thread: OwnedHandle::new(handle),
             canceller,
-            progress_bytes,
+            read_state,
         }),
         Err(e) => {
             // The thread never started, so nothing will run the proc that
@@ -213,8 +210,8 @@ pub(super) unsafe fn create_relay_thread_with_stdin_closer(
 
 /// Wait for output relays to finish while they are still making progress.
 ///
-/// Each successful output write restarts the idle timeout, but not the overall
-/// timeout. On timeout, reads cancel. Blocked writes or flushes cannot be
+/// Only unchanged pending reads count toward the idle timeout. On the overall
+/// or idle timeout, reads cancel. Blocked writes or flushes cannot be
 /// cancelled, so callers must also limit how long they wait for the relay
 /// threads to exit.
 pub(super) fn drain_output_relays_within(
@@ -229,26 +226,40 @@ pub(super) fn drain_output_relays_within(
     let handles: Vec<HANDLE> = relays.iter().map(|relay| relay.thread().get()).collect();
     let started = Instant::now();
     let mut idle_started = started;
-    let mut last_progress = total_progress(relays);
+    let mut previous: Vec<_> = relays.iter().map(|relay| relay.read_state()).collect();
 
     loop {
         let now = Instant::now();
-        let progress = total_progress(relays);
-        if progress != last_progress {
-            last_progress = progress;
-            idle_started = now;
+        let mut delivering = false;
+        for (relay, last) in relays.iter().zip(&mut previous) {
+            let state = relay.read_state();
+            if state != *last {
+                idle_started = now;
+                *last = state;
+            }
+            if state % 2 == 1
+                && unsafe {
+                    windows::Win32::System::Threading::WaitForSingleObject(relay.thread().get(), 0)
+                } == WAIT_TIMEOUT
+            {
+                delivering = true;
+                idle_started = now;
+            }
         }
-
         let idle_elapsed = now.saturating_duration_since(idle_started);
         let total_elapsed = now.saturating_duration_since(started);
-        let remaining_idle = idle_window.saturating_sub(idle_elapsed);
+        let remaining_idle = if delivering {
+            DRAIN_POLL_INTERVAL
+        } else {
+            idle_window.saturating_sub(idle_elapsed)
+        };
         let remaining_cap = absolute_cap.saturating_sub(total_elapsed);
         let wait_for = DRAIN_POLL_INTERVAL.min(remaining_idle).min(remaining_cap);
         // SAFETY: relays own all handles throughout the wait.
         match unsafe { WaitForMultipleObjects(&handles, true, wait_for.as_millis() as u32) } {
             WAIT_OBJECT_0 => return Ok(OutputRelayDrain::Drained),
             WAIT_TIMEOUT => {
-                if idle_elapsed >= idle_window || total_elapsed >= absolute_cap {
+                if (!delivering && idle_elapsed >= idle_window) || total_elapsed >= absolute_cap {
                     for relay in relays {
                         relay.cancel_read();
                     }
@@ -263,13 +274,6 @@ pub(super) fn drain_output_relays_within(
             }
         }
     }
-}
-
-fn total_progress(relays: &[&PipeRelay]) -> u64 {
-    relays
-        .iter()
-        .map(|relay| relay.progress_bytes())
-        .sum::<u64>()
 }
 
 // ── Stop-event-aware pipe relay ────────────────────────────────────────────
@@ -1021,8 +1025,8 @@ mod tests {
     #[test]
     fn output_drain_waits_for_all_relays_to_exit() {
         let (first_read, first_write) = create_test_pipes();
-        let (second_read, mut second_write) = create_test_pipes();
-        let (_destination_read, destination_write) = create_test_pipes();
+        let (second_read, second_write) = create_test_pipes();
+        let (mut destination_read, destination_write) = create_test_pipes();
         let first =
             unsafe { create_relay_thread(first_read.get(), destination_write.get()).unwrap() };
         let second =
@@ -1033,19 +1037,23 @@ mod tests {
             WAIT_OBJECT_0
         );
 
-        let source = SendOwnedHandle::take(&mut second_write);
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(40));
-            drop(source);
+        let mut written = 0;
+        unsafe { WriteFile(second_write.get(), Some(b"chunk"), Some(&mut written), None).unwrap() };
+        drop(second_write);
+        drop(destination_write);
+        let destination = SendOwnedHandle::take(&mut destination_read);
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            read_from_pipe(destination.get())
         });
         let result = drain_output_relays_within(
             &[&first, &second],
-            Duration::from_secs(1),
+            Duration::from_millis(200),
             Duration::from_secs(2),
         )
         .unwrap();
         let second_finished = unsafe { WaitForSingleObject(second.thread().get(), 0) };
-        writer.join().unwrap();
+        assert_eq!(reader.join().unwrap(), "chunk");
 
         assert_eq!(result, OutputRelayDrain::Drained);
         assert_eq!(second_finished, WAIT_OBJECT_0, "must wait for both relays");
@@ -1241,7 +1249,6 @@ mod tests {
         );
         assert!(output.len() >= 12 && output.len() < 200 * 6);
         assert_eq!(output, "chunk\n".repeat(output.len() / 6));
-        assert_eq!(relay.progress_bytes(), output.len() as u64);
     }
 
     // ── Tests for `create_relay_thread_with_stop` ──────────────────────────

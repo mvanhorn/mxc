@@ -902,6 +902,8 @@ if (-not (Test-Path $streamingConfig)) {
 function Run-PostExitOutputTest {
     $name = 'post-exit stdout/stderr draining'
     $root = 'C:\mxc_post_exit_output'
+    $out = $null
+    $err = $null
     $process = $null
     $pass = $false
     $reason = ''
@@ -965,28 +967,99 @@ exit 42
         if (-not (Test-Path -LiteralPath $config -PathType Leaf)) {
             throw "Required config missing: $config"
         }
-        $stdout = Join-Path $root 'stdout.txt'
-        $stderr = Join-Path $root 'stderr.txt'
-        $command = '/d /s /c ""{0}" "{1}" 1>"{2}" 2>"{3}""' -f $WxcExec, $config, $stdout, $stderr
-        $process = Start-Process -FilePath $env:ComSpec -ArgumentList $command `
-            -WindowStyle Hidden -PassThru
-        if (-not $process.WaitForExit(120000)) {
-            throw 'Executor did not finish within 120 seconds.'
-        }
-        if ($process.ExitCode -ne 42) {
-            throw "Expected workload exit 42, got $($process.ExitCode)."
-        }
-        foreach ($stream in @(
-                @{ Prefix = 'STDOUT'; Path = $stdout },
-                @{ Prefix = 'STDERR'; Path = $stderr }
-            )) {
-            $expected = @("$($stream.Prefix)-AFTER-PARENT-EXIT")
-            $expected += 1..60 | ForEach-Object { '{0}-LINE {1:D3}' -f $stream.Prefix, $_ }
-            $expected += "$($stream.Prefix)-END"
-            $actual = @(Get-Content -LiteralPath $stream.Path)
-            if (($actual -join "`n") -cne ($expected -join "`n")) {
-                throw "$($stream.Prefix) incomplete or unexpected: expected 62 lines, got $($actual.Count). See $($stream.Path)."
+        foreach ($capture in 'file', 'pipe') {
+            $stdout = Join-Path $root "$capture-stdout.txt"
+            $stderr = Join-Path $root "$capture-stderr.txt"
+            if ($capture -eq 'file') {
+                $command = '/d /s /c ""{0}" "{1}" 1>"{2}" 2>"{3}""' -f $WxcExec, $config, $stdout, $stderr
+                $process = Start-Process -FilePath $env:ComSpec -ArgumentList $command `
+                    -WindowStyle Hidden -PassThru
+            } else {
+                $start = [Diagnostics.ProcessStartInfo]::new()
+                $start.FileName = $WxcExec
+                $start.Arguments = '"{0}"' -f $config
+                $start.UseShellExecute = $false
+                $start.CreateNoWindow = $true
+                $start.RedirectStandardOutput = $true
+                $start.RedirectStandardError = $true
+                $process = [Diagnostics.Process]::Start($start)
+                $out = $process.StandardOutput
+                $err = $process.StandardError
+                $limit = 4096
+                $streams = @(
+                    @{ Name = 'stdout'; Reader = $out; Path = $stdout; Text = [Text.StringBuilder]::new(); Lines = 0 }
+                    @{ Name = 'stderr'; Reader = $err; Path = $stderr; Text = [Text.StringBuilder]::new(); Lines = 0 }
+                )
+                foreach ($phase in 'prefix', 'tail') {
+                    # Read single characters up to the pause marker, then drain in chunks.
+                    $size = if ($phase -eq 'prefix') { 1 } else { 1024 }
+                    $timeout = if ($phase -eq 'prefix') { 30000 } else { 120000 }
+                    $clock = [Diagnostics.Stopwatch]::StartNew()
+                    $pending = @{}
+                    foreach ($stream in $streams) {
+                        $stream.Buffer = [char[]]::new($size)
+                        $pending[$stream.Name] = $stream.Reader.ReadAsync($stream.Buffer, 0, $size)
+                    }
+                    while ($pending.Count) {
+                        $tasks = [Threading.Tasks.Task[]]@($pending.Values)
+                        $remaining = [int][Math]::Max(0L, $timeout - $clock.ElapsedMilliseconds)
+                        if ([Threading.Tasks.Task]::WaitAny($tasks, $remaining) -lt 0 -or $remaining -eq 0) {
+                            throw "Timed out reading redirected output ($phase)."
+                        }
+                        foreach ($stream in $streams) {
+                            $task = $pending[$stream.Name]
+                            if (-not $task -or -not $task.IsCompleted) { continue }
+                            $count = $task.GetAwaiter().GetResult()
+                            if ($stream.Text.Length + $count -gt $limit) {
+                                throw "Redirected $($stream.Name) exceeded $limit characters."
+                            }
+                            if ($count -eq 0) {
+                                if ($phase -eq 'prefix') { throw "Early EOF on $($stream.Name)." }
+                                $pending.Remove($stream.Name)
+                                continue
+                            }
+                            [void]$stream.Text.Append($stream.Buffer, 0, $count)
+                            if ($phase -eq 'prefix' -and $stream.Buffer[0] -eq "`n") {
+                                $stream.Lines++
+                                if ($stream.Lines -eq 11) {
+                                    $pending.Remove($stream.Name)
+                                    continue
+                                }
+                            }
+                            $pending[$stream.Name] = $stream.Reader.ReadAsync($stream.Buffer, 0, $size)
+                        }
+                    }
+                    if ($phase -eq 'prefix') {
+                        if (($streams[0].Text.ToString() -split '\r?\n')[-2] -cne 'STDOUT-LINE 010') {
+                            throw 'Missing stdout pause marker.'
+                        }
+                        Start-Sleep -Seconds 8
+                    }
+                }
+                foreach ($stream in $streams) {
+                    [IO.File]::WriteAllText($stream.Path, $stream.Text.ToString())
+                }
             }
+            if (-not $process.WaitForExit(120000)) {
+                throw 'Executor did not finish within 120 seconds.'
+            }
+            if ($process.ExitCode -ne 42) {
+                throw "Expected workload exit 42, got $($process.ExitCode)."
+            }
+            foreach ($stream in @(
+                    @{ Prefix = 'STDOUT'; Path = $stdout },
+                    @{ Prefix = 'STDERR'; Path = $stderr }
+                )) {
+                $expected = @("$($stream.Prefix)-AFTER-PARENT-EXIT")
+                $expected += 1..60 | ForEach-Object { '{0}-LINE {1:D3}' -f $stream.Prefix, $_ }
+                $expected += "$($stream.Prefix)-END"
+                $actual = @(Get-Content -LiteralPath $stream.Path)
+                if (($actual -join "`n") -cne ($expected -join "`n")) {
+                    throw "$($stream.Prefix) incomplete or unexpected: expected 62 lines, got $($actual.Count). See $($stream.Path)."
+                }
+            }
+            $process.Dispose()
+            $process = $null
         }
         $pass = $true
     } catch {
@@ -1006,6 +1079,8 @@ exit 42
             $pass = $false
             $reason = "$reason Cleanup failed: $($_.Exception.Message)"
         } finally {
+            if ($null -ne $out) { $out.Dispose() }
+            if ($null -ne $err) { $err.Dispose() }
             if ($null -ne $process) { $process.Dispose() }
         }
     }
